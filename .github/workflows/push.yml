@@ -1,0 +1,29 @@
+# Kindr: Erinnerungen als Push aufs Handy, auch wenn die App geschlossen ist.
+# GitHubs eigener Zeitplan lässt oft Läufe aus. Deshalb stößt cron-job.org (kostenlos) diesen Ablauf alle 5 Minuten an:
+#   POST https://api.github.com/repos/<Konto>/kindr-push/actions/workflows/push.yml/dispatches
+#   Header: Authorization: Bearer <Fine-grained Token, nur dieses Repository, „Actions: Read and write“>
+#           Accept: application/vnd.github+json
+#   Body:   {"ref":"main"}
+# Jeder Lauf schickt fällige Erinnerungen sofort und wartet auf die der nächsten 6 Minuten, um sie auf die Minute genau zu senden.
+name: Kindr Push
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,37 * * * *'     # Reserve, falls cron-job.org einmal ausfällt
+
+concurrency: kindr-push
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Fällige Erinnerungen senden
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: node send.js --vorlauf 6
