@@ -1,6 +1,6 @@
 # Kindr: Erinnerungen als Push aufs Handy, auch wenn die App geschlossen ist.
 # GitHubs eigener Zeitplan lässt oft Läufe aus. Deshalb stößt cron-job.org (kostenlos) diesen Ablauf alle 5 Minuten an:
-#   POST https://api.github.com/repos/<Konto>/kindr-push/actions/workflows/push.yml/dispatches
+#   POST https://api.github.com/repos/Halbmenschtier/kindr-push/actions/workflows/push.yml/dispatches
 #   Header: Authorization: Bearer <Fine-grained Token, nur dieses Repository, „Actions: Read and write“>
 #           Accept: application/vnd.github+json
 #   Body:   {"ref":"main"}
