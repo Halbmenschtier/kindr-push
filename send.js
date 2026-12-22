@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* Kindr · Push-Sender (ohne Pakete, Node 20+)
-   Liest die Geräte-Anmeldungen (pushTokens) und die Erinnerungspläne der Kinder (children/{cid}/push/plan) aus Firestore
-   und schickt fällige Erinnerungen per Firebase Cloud Messaging. Die Pläne berechnet die App selbst; hier wird nur gesendet.
+   Liest die Geräte-Anmeldungen (pushTokens) und je Kind Erinnerungsplan und neue Einträge (children/{cid}/push) aus Firestore
+   und schickt Fälliges per Firebase Cloud Messaging. Die Pläne berechnet die App selbst; hier wird nur gesendet.
    Angestoßen alle 5 Minuten von cron-job.org (workflow_dispatch), siehe .github/workflows/push.yml.
 
    Aufruf: node send.js [--vorlauf 6] [--probe]
@@ -15,6 +15,7 @@ const arg = (n, d) => { const i = process.argv.indexOf('--' + n); return i < 0 ?
 const VORLAUF = Math.min(10, Math.max(0, +arg('vorlauf', 0) || 0));
 const PROBE = !!arg('probe', false) || !!process.env.FIRESTORE_EMULATOR_HOST;
 const LATE = 30 * 60e3;           // verpasste Punkte bis 30 Min. nachholen
+const LATE_EV = 60 * 60e3;        // neue Einträge anderer Personen bis 60 Min. nachholen
 const KEEP = 3 * 864e5;           // Merkliste gesendeter Punkte 3 Tage behalten
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
@@ -95,20 +96,24 @@ async function isMember(cid, uid) {
   if (!memberCache.has(k)) memberCache.set(k, getDoc(`children/${cid}/members/${uid}`).then(m => !!m && (!m.until || m.until > Date.now())).catch(() => false));
   return memberCache.get(k);
 }
-/* Plan eines Kindes (kurz zwischengespeichert, vor dem Senden nach Wartezeit neu gelesen) */
-const planCache = new Map();
-async function planOf(cid, fresh) {
-  const c = planCache.get(cid);
-  if (c && !fresh && Date.now() - c.at < 60e3) return c.items;
-  const d = await getDoc(`children/${cid}/push/plan`).catch(e => { console.error('  ! ' + e.message); return null; });
-  const items = (d && Array.isArray(d.items) ? d.items : []).filter(x => x && x.key && x.kind && +x.at);
-  planCache.set(cid, { at: Date.now(), items });
-  return items;
+/* Alles, was für ein Kind ansteht: Erinnerungsplan (push/plan) und Mitteilungen über neue Einträge (push/ev_{uid}_{gerät}).
+   by = Konto, das eingetragen hat (steckt in der Dokument-Kennung, von den Regeln geprüft). */
+async function itemsOf(cid) {
+  const docs = await listDocs(`children/${cid}/push`).catch(e => { console.error('  ! Plan lesen: ' + e.message.replace(/children\/\S+/g, 'children/…')); return []; });
+  return docs.flatMap(d => {
+    const by = d.id === 'plan' ? null : (d.id.match(/^ev_(.+)_[a-z0-9]+$/) || [])[1];
+    if (by === undefined) return [];
+    return (Array.isArray(d.items) ? d.items : []).filter(x => x && x.key && x.kind && +x.at && /^ev_/.test(x.kind) === !!by).map(x => ({ ...x, by }));
+  });
 }
+/* Hunger, Windel und Beikost nicht senden, solange der Schlaf-Timer läuft. Die App plant sie nach dem Aufwachen neu. */
+const HOLD = new Set(['rm_hunger', 'rm_diaper', 'rm_food']);
+const HOLD_MAX = 14 * 36e5;       // vergessener Schlaf-Timer blockiert nicht ewig
+const asleep = async cid => { const c = await getDoc('children/' + cid).catch(() => null); return !!(c && c.sleepStart && Date.now() - c.sleepStart < HOLD_MAX); };
 const quietNow = (tz, at) => { try { const h = +new Intl.DateTimeFormat('de-DE', { hour: 'numeric', hourCycle: 'h23', timeZone: tz || 'Europe/Berlin' }).format(at); return h >= 22 || h < 7; } catch { return false; } };
 
-async function sendPush(dev, msg) {
-  if (PROBE) { log('  (Probe) an', dev.id.slice(0, 8), '→', msg.title); return true; }
+async function sendPush(dev, msg, kind) {
+  if (PROBE) { log('  (Probe) an', dev.id.slice(0, 8), '→', kind, EMU ? msg.title + ' | ' + msg.body : ''); return true; }
   const r = await fetch(`https://fcm.googleapis.com/v1/projects/${PROJECT}/messages:send`, {
     method: 'POST', headers: await H(),
     body: JSON.stringify({ message: { token: dev.token, data: msg, webpush: { headers: { Urgency: 'high', TTL: '3600' } } } }),
@@ -123,36 +128,41 @@ async function sendPush(dev, msg) {
 }
 
 async function main() {
-  const start = Date.now();
+  const end = Date.now() + VORLAUF * 60e3;
   await loadSent();
   const devices = (await listDocs('pushTokens')).filter(d => d.token && d.uid && Array.isArray(d.kids));
   log(`${devices.length} Gerät(e) angemeldet${PROBE ? ' (Probe)' : ''}`);
-  const jobs = [];
-  for (const dev of devices) {
-    const kinds = new Set(dev.kinds || []);
-    for (const cid of dev.kids.slice(0, 10)) {
-      if (!await isMember(cid, dev.uid)) continue;
-      for (const it of await planOf(cid)) {
-        if (!kinds.has(it.kind) || it.at > start + VORLAUF * 60e3 || it.at < start - LATE) continue;
-        const key = `${dev.id.slice(0, 16)}|${cid}|${it.key}`;
-        if (!sent[key]) jobs.push({ dev, cid, it, key });
+  let n = 0;
+  // Runde: alles frisch lesen, Fälliges senden, bis zum nächsten Punkt warten (höchstens 1 Min., damit neue Einträge schnell ankommen).
+  // Durch das Neulesen fällt weg, was sich inzwischen erledigt hat (z. B. Kind schläft, Medikament gegeben).
+  for (;;) {
+    const items = new Map(), sleeping = new Map(), now = Date.now();
+    let next = Infinity;
+    for (const dev of devices) {
+      const kinds = new Set(dev.kinds || []);
+      for (const cid of dev.kids.slice(0, 10)) {
+        if (!await isMember(cid, dev.uid)) continue;
+        if (!items.has(cid)) items.set(cid, (await itemsOf(cid)).sort((a, b) => a.at - b.at));
+        for (const it of items.get(cid)) {
+          if (!kinds.has(it.kind) || it.by === dev.uid || it.at < now - (it.by ? LATE_EV : LATE)) continue;
+          const key = `${dev.id.slice(0, 16)}|${cid}|${it.key}`;
+          if (sent[key]) continue;
+          if (it.at > now) { if (it.at <= end) next = Math.min(next, it.at); continue; }
+          if (HOLD.has(it.kind)) {
+            if (!sleeping.has(cid)) sleeping.set(cid, await asleep(cid));
+            if (sleeping.get(cid)) continue;
+          }
+          sent[key] = Date.now(); sentDirty = true;
+          // Ins Protokoll nur die Art, nie Titel oder Text: Repository und Protokolle sind öffentlich
+          if (dev.quiet && quietNow(dev.tz, it.at)) { log('  Nachtruhe:', it.kind); continue; }
+          if (await sendPush(dev, { title: String(it.title || 'Kindr').slice(0, 80), body: String(it.body || '').slice(0, 160), tag: String(it.key).slice(0, 60) }, it.kind)) { n++; log('  gesendet:', it.kind); }
+        }
       }
     }
+    await saveSent();
+    if (next === Infinity) break;
+    await new Promise(r => setTimeout(r, Math.min(60e3, Math.max(0, next - Date.now()))));
   }
-  jobs.sort((a, b) => a.it.at - b.it.at);
-  let n = 0;
-  for (const j of jobs) {
-    const wait = j.it.at - Date.now();
-    if (wait > 0) { await saveSent(); await new Promise(r => setTimeout(r, wait)); }
-    if (sent[j.key]) continue;
-    // Plan hat sich vielleicht geändert (z. B. Kind schläft schon, Medikament gegeben): nur senden, wenn der Punkt noch drin ist
-    const still = (await planOf(j.cid, wait > 0)).find(x => x.key === j.it.key);
-    if (!still) continue;
-    sent[j.key] = Date.now(); sentDirty = true;
-    if (j.dev.quiet && quietNow(j.dev.tz, still.at)) { log('  Nachtruhe:', still.title); continue; }
-    if (await sendPush(j.dev, { title: String(still.title || 'Kindr').slice(0, 80), body: String(still.body || '').slice(0, 160), tag: String(still.key).slice(0, 60) })) { n++; log('  gesendet:', still.title); }
-  }
-  await saveSent();
   log(`${n} Mitteilung(en) gesendet`);
 }
 main().catch(e => { console.error('Fehler: ' + e.message); process.exit(1); });

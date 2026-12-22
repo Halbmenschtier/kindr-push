@@ -9,6 +9,9 @@ Nichts davon wird mit anderen Projekten geteilt. Fällt ein anderes Projekt weg 
 So funktioniert es:
 - Die App berechnet nach jedem Eintrag die nächsten Erinnerungen eines Kindes und speichert sie in Firestore (`children/{id}/push/plan`).
 - Jedes Handy, auf dem Push eingeschaltet ist, meldet sich in `pushTokens` an (welches Kind, welche Erinnerungen, Nachtruhe).
+- Trägt jemand etwas ein, legt sein Handy dazu eine Mitteilung ab (`children/{id}/push/ev_…`). Sie geht an alle anderen Konten mit Zugriff.
+- Hunger, Windel und Beikost werden nicht gesendet, solange der Schlaf-Timer läuft; die App plant sie kurz nach dem Aufwachen neu.
+- Im Protokoll steht nur die Art der Mitteilung, nie Name oder Inhalt (die Protokolle sind öffentlich).
 - Dieser GitHub-Ablauf läuft alle 5 Minuten, liest beides und schickt fällige Erinnerungen über Firebase Cloud Messaging.
   Erinnerungen der nächsten 6 Minuten wartet er ab und schickt sie auf die Minute genau.
 
